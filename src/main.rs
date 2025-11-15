@@ -1,5 +1,5 @@
-mod repl;
+mod parser;
 
 fn main() {
-    repl::repl();
+    parser::repl();
 }
