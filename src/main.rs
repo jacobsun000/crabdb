@@ -1,7 +1,9 @@
-use std::io::{self, Write};
+use std::env;
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom, Write};
 
-fn repl() {
-    let mut table = Table::new();
+fn repl(db_path: &str) {
+    let mut table = Table::new(db_path);
     loop {
         print!("db > ");
         io::stdout().flush().expect("Error flushing stdout");
@@ -12,6 +14,10 @@ fn repl() {
         if input.trim().starts_with('.') {
             match MetaCommand::from(input.trim()) {
                 MetaCommand::Exit => {
+                    let result = table.save();
+                    if result.is_err() {
+                        println!("Error saving database: {}", result.err().unwrap());
+                    }
                     return;
                 }
                 MetaCommand::Unrecognized => {
@@ -107,71 +113,131 @@ const TABLE_MAX_ROWS: usize = ROWS_PER_PAGE * TABLE_MAX_PAGES;
 
 type Page = [u8; PAGE_SIZE];
 
-pub struct Table {
-    pub num_rows: u32,
+pub struct Pager {
+    pub file: File,
+    pub file_length: usize,
     pub pages: [Option<Box<Page>>; TABLE_MAX_PAGES],
 }
 
-impl Table {
-    fn new() -> Self {
-        Self {
-            num_rows: 0,
+impl Pager {
+    pub fn open(db_path: &str) -> io::Result<Self> {
+        let file = File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(db_path)?;
+
+        let file_length = file.metadata()?.len() as usize;
+
+        Ok(Self {
+            file,
+            file_length,
             pages: std::array::from_fn(|_| None),
-        }
+        })
     }
 
-    fn get_page(&self, page_num: usize) -> &Page {
+    pub fn get(&mut self, page_num: usize) -> Result<&mut Page, String> {
         if page_num >= TABLE_MAX_PAGES {
             panic!("Tried to fetch page {} > max {}", page_num, TABLE_MAX_PAGES);
         }
-
-        if self.pages[page_num].is_none() {
-            panic!("Tried to fetch uninitialized page {}", page_num);
+        if self.pages[page_num].is_some() {
+            return Ok(self.pages[page_num]
+                .as_deref_mut()
+                .ok_or("Failed to get page.")?);
         }
 
-        self.pages[page_num].as_deref().unwrap()
+        let mut page = Box::new([0u8; PAGE_SIZE]);
+
+        let num_pages = self.file_length.div_ceil(PAGE_SIZE);
+
+        if page_num < num_pages {
+            let page_pos = (page_num * PAGE_SIZE) as u64;
+            self.file
+                .seek(SeekFrom::Start(page_pos))
+                .map_err(|_| "Error seeking file.".to_string())?;
+            self.file
+                .read(&mut page[..])
+                .map_err(|_| "Error seeking file".to_string())?;
+        }
+        self.pages[page_num] = Some(page);
+        self.pages[page_num]
+            .as_deref_mut()
+            .ok_or("Failed to get page.".into())
     }
 
-    fn get_page_mut(&mut self, page_num: usize) -> &mut Page {
-        if page_num >= TABLE_MAX_PAGES {
-            panic!("Tried to fetch page {} > max {}", page_num, TABLE_MAX_PAGES);
-        }
-
+    pub fn flush(&mut self, page_num: usize, size: usize) -> Result<(), String> {
         if self.pages[page_num].is_none() {
-            self.pages[page_num] = Some(Box::new([0u8; PAGE_SIZE]));
+            return Err("Tried to flush null page.".into());
         }
 
-        self.pages[page_num].as_deref_mut().unwrap()
+        let page_pos = (page_num * PAGE_SIZE) as u64;
+        let result = self.file.seek(SeekFrom::Start(page_pos));
+        if result.is_err() {
+            return Err("Error seeking file.".into());
+        }
+
+        let page = self.pages[page_num]
+            .as_deref()
+            .ok_or("Failed to get page.")?;
+        let result = self.file.write(page[..size].as_ref());
+        if result.is_err() {
+            return Err("Error writing file.".into());
+        }
+
+        Ok(())
+    }
+}
+
+pub struct Table {
+    pub num_rows: usize,
+    pub pager: Pager,
+}
+
+impl Table {
+    fn new(db_path: &str) -> Self {
+        let pager = Pager::open(db_path).expect("Unable to open database file");
+        Self {
+            num_rows: pager.file_length / ROW_SIZE,
+            pager,
+        }
     }
 
-    fn row_slot(&self, row_num: u32) -> &[u8] {
-        let row_num = row_num as usize;
+    fn row_slot(&mut self, row_num: usize) -> &mut [u8] {
         if row_num >= TABLE_MAX_ROWS {
             panic!("Row {} out of bounds (max {})", row_num, TABLE_MAX_ROWS);
         }
 
         let page_num = row_num / ROWS_PER_PAGE;
         let row_offset = row_num % ROWS_PER_PAGE;
-
-        let page = self.get_page(page_num);
         let byte_offset = row_offset * ROW_SIZE;
 
-        &page[byte_offset..byte_offset + ROW_SIZE]
-    }
-
-    fn row_slot_mut(&mut self, row_num: u32) -> &mut [u8] {
-        let row_num = row_num as usize;
-        if row_num >= TABLE_MAX_ROWS {
-            panic!("Row {} out of bounds (max {})", row_num, TABLE_MAX_ROWS);
-        }
-
-        let page_num = row_num / ROWS_PER_PAGE;
-        let row_offset = row_num % ROWS_PER_PAGE;
-
-        let page = self.get_page_mut(page_num);
-        let byte_offset = row_offset * ROW_SIZE;
-
+        let page = self
+            .pager
+            .get(page_num)
+            .expect("Unable to get page from pager");
         &mut page[byte_offset..byte_offset + ROW_SIZE]
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        let num_full_pages = self.num_rows / ROWS_PER_PAGE;
+
+        for i in 0..num_full_pages {
+            if self.pager.pages[i].is_some() {
+                self.pager.flush(i, PAGE_SIZE)?;
+            }
+        }
+
+        let num_additional_rows = self.num_rows % ROWS_PER_PAGE;
+        if num_additional_rows > 0 {
+            let page_num = num_full_pages;
+            if self.pager.pages[page_num].is_some() {
+                let size = num_additional_rows * ROW_SIZE;
+                self.pager.flush(page_num, size)?;
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -189,22 +255,23 @@ impl Statement {
     }
 
     fn execute_insert(&self, table: &mut Table) -> Result<(), String> {
-        if let Some(row) = self.row {
-            if table.num_rows >= TABLE_MAX_ROWS as u32 {
-                return Err("Table full.".into());
-            }
-
-            let slot = table.row_slot_mut(table.num_rows);
-            let row_bytes: &[u8; ROW_SIZE] = unsafe { std::mem::transmute(&row) };
-            slot.copy_from_slice(row_bytes);
-
-            table.num_rows += 1;
-            return Ok(());
+        if self.row.is_none() {
+            return Err("No row to insert.".into());
         }
-        Err("No row to insert.".into())
+        let row = self.row.unwrap();
+        if table.num_rows >= TABLE_MAX_ROWS {
+            return Err("Table full.".into());
+        }
+
+        let slot = table.row_slot(table.num_rows);
+        let row_bytes: &[u8; ROW_SIZE] = unsafe { std::mem::transmute(&row) };
+        slot.copy_from_slice(row_bytes);
+
+        table.num_rows += 1;
+        Ok(())
     }
 
-    fn execute_select(&self, table: &Table) -> Result<(), String> {
+    fn execute_select(&self, table: &mut Table) -> Result<(), String> {
         for i in 0..table.num_rows {
             let slot = table.row_slot(i);
             let row: &Row = unsafe { &*(slot.as_ptr() as *const Row) };
@@ -242,5 +309,6 @@ impl TryFrom<&str> for Statement {
 }
 
 fn main() {
-    repl();
+    let db_path = env::args().nth(1).unwrap_or("storage.db".to_string());
+    repl(&db_path);
 }
