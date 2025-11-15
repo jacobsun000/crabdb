@@ -212,8 +212,8 @@ impl Statement {
             println!(
                 "({}, {}, {})",
                 row.id,
-                String::from_utf8_lossy(&row.username),
-                String::from_utf8_lossy(&row.email)
+                String::from_utf8_lossy(&row.username).trim_end_matches('\0'),
+                String::from_utf8_lossy(&row.email).trim_end_matches('\0')
             );
         }
     }
