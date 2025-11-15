@@ -27,8 +27,10 @@ fn repl() {
                 continue;
             }
         };
-        statement.execute(&mut table);
-        println!("Executed.");
+        match statement.execute(&mut table) {
+            Ok(()) => println!("Executed."),
+            Err(message) => println!("Error: {}", message),
+        }
     }
 }
 
@@ -68,12 +70,12 @@ impl Row {
             return Err("expected 3 fields".into());
         }
 
-        let id: u32 = parts[0].parse().map_err(|_| "bad id number")?;
+        let id: u32 = parts[0].parse().map_err(|_| "Invalid id number.")?;
         let username = parts[1].as_bytes();
         let username: [u8; USERNAME_SIZE] = {
             let mut array = [0; USERNAME_SIZE];
             if username.len() > USERNAME_SIZE {
-                return Err("username too long".into());
+                return Err("String is too long.".into());
             }
             array[..username.len()].copy_from_slice(username);
             array
@@ -82,7 +84,7 @@ impl Row {
         let email: [u8; EMAIL_SIZE] = {
             let mut array = [0; EMAIL_SIZE];
             if email.len() > EMAIL_SIZE {
-                return Err("email too long".into());
+                return Err("String is too long.".into());
             }
             array[..email.len()].copy_from_slice(email);
             array
@@ -179,22 +181,17 @@ struct Statement {
 }
 
 impl Statement {
-    fn execute(&self, table: &mut Table) {
+    fn execute(&self, table: &mut Table) -> Result<(), String> {
         match self.kind {
-            StatementKind::Insert => {
-                self.execute_insert(table);
-            }
-            StatementKind::Select => {
-                self.execute_select(table);
-            }
+            StatementKind::Insert => self.execute_insert(table),
+            StatementKind::Select => self.execute_select(table),
         }
     }
 
-    fn execute_insert(&self, table: &mut Table) {
+    fn execute_insert(&self, table: &mut Table) -> Result<(), String> {
         if let Some(row) = self.row {
             if table.num_rows >= TABLE_MAX_ROWS as u32 {
-                println!("Error: Table full.");
-                return;
+                return Err("Table full.".into());
             }
 
             let slot = table.row_slot_mut(table.num_rows);
@@ -202,10 +199,12 @@ impl Statement {
             slot.copy_from_slice(row_bytes);
 
             table.num_rows += 1;
+            return Ok(());
         }
+        Err("No row to insert.".into())
     }
 
-    fn execute_select(&self, table: &Table) {
+    fn execute_select(&self, table: &Table) -> Result<(), String> {
         for i in 0..table.num_rows {
             let slot = table.row_slot(i);
             let row: &Row = unsafe { &*(slot.as_ptr() as *const Row) };
@@ -216,6 +215,7 @@ impl Statement {
                 String::from_utf8_lossy(&row.email).trim_end_matches('\0')
             );
         }
+        Ok(())
     }
 }
 
@@ -224,7 +224,7 @@ impl TryFrom<&str> for Statement {
 
     fn try_from(input: &str) -> Result<Self, Self::Error> {
         if input.starts_with("insert") {
-            let row = input.strip_prefix("insert").ok_or("Missing insert data")?;
+            let row = input.strip_prefix("insert").ok_or("Missing insert data.")?;
             let row = Row::parse_line(row)?;
             Ok(Self {
                 kind: StatementKind::Insert,
