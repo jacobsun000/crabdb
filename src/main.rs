@@ -241,6 +241,43 @@ impl Table {
     }
 }
 
+pub struct Cursor<'a> {
+    table: &'a mut Table,
+    row_num: usize,
+    end_of_table: bool,
+}
+
+impl<'a> Cursor<'a> {
+    pub fn table_start(table: &'a mut Table) -> Self {
+        let end_of_table = table.num_rows == 0;
+        Self {
+            table,
+            row_num: 0,
+            end_of_table,
+        }
+    }
+
+    pub fn table_end(table: &'a mut Table) -> Self {
+        let row_num = table.num_rows;
+        Self {
+            table,
+            row_num,
+            end_of_table: true,
+        }
+    }
+
+    pub fn value(&mut self) -> &mut [u8] {
+        self.table.row_slot(self.row_num)
+    }
+
+    pub fn advance(&mut self) {
+        self.row_num += 1;
+        if self.row_num >= self.table.num_rows {
+            self.end_of_table = true;
+        }
+    }
+}
+
 struct Statement {
     kind: StatementKind,
     row: Option<Row>,
@@ -263,7 +300,8 @@ impl Statement {
             return Err("Table full.".into());
         }
 
-        let slot = table.row_slot(table.num_rows);
+        let mut cursor = Cursor::table_end(table);
+        let slot = cursor.value();
         let row_bytes: &[u8; ROW_SIZE] = unsafe { std::mem::transmute(&row) };
         slot.copy_from_slice(row_bytes);
 
@@ -272,8 +310,9 @@ impl Statement {
     }
 
     fn execute_select(&self, table: &mut Table) -> Result<(), String> {
-        for i in 0..table.num_rows {
-            let slot = table.row_slot(i);
+        let mut cursor = Cursor::table_start(table);
+        while !cursor.end_of_table {
+            let slot = cursor.value();
             let row: &Row = unsafe { &*(slot.as_ptr() as *const Row) };
             println!(
                 "({}, {}, {})",
@@ -281,6 +320,7 @@ impl Statement {
                 String::from_utf8_lossy(&row.username).trim_end_matches('\0'),
                 String::from_utf8_lossy(&row.email).trim_end_matches('\0')
             );
+            cursor.advance();
         }
         Ok(())
     }
